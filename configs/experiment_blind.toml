@@ -90,12 +90,35 @@ train_host_model = false
 # ---------------------------------------------------------------------------
 
 [pipeline]
-# Blind decoding: train the reveal network from normalized modified weights
-# alone. The receiver does not receive the clean host checkpoint. The decoder
-# gets raw normalized weights plus a fixed local high-pass feature.
-# The 128 KB starting payload is intentionally conservative; scale only after
-# validating recovery and host utility on held-out payloads.
+# Blind decoding: the receiver gets only the modified model (plus a shared
+# key), never the clean host checkpoint.
 reference_decoding = false
+# "qim": keyed dither-modulation QIM with a learned adaptive capacity gate
+#        (models/qim.py). The sender snaps each weight onto one of two
+#        interleaved lattices chosen by the bit, so the receiver can read the
+#        bit without knowing the clean weight. Host interference is removed
+#        rather than learned around.
+# "learned": the previous CNN encoder + attention reveal network on raw
+#        modified weights. Kept only as a baseline (reached ~56% bit accuracy):
+#        host weights (std ~0.023) swamp any edit small enough to keep accuracy.
+blind_scheme = "qim"
+
+[qim]
+# Lattice step in normalised weight units (x clean max-abs scale = raw units).
+# Max per-weight change is step/2 (0.0005 normalised, ~2% of the typical
+# weight). Larger = more robust to later re-quantisation/fine-tuning but more
+# distortion; smaller = stealthier. Decoding is exact for any step as long as
+# the gate keeps alpha > 0.5 on enough weights of each cell.
+step = 0.001
+# Secret key: seeds the per-weight dither. Wrong seed => ~50% bit accuracy.
+seed = 20261216
+# Scales logits for the payload BCE only. Fixed (not learned) so the payload
+# loss keeps a margin instead of letting the gate slide to alpha ~ 0.5.
+temperature = 10.0
+gate_hidden = 16
+# sigmoid(2.0) ~ 0.88: every bit decodes from step 0, and the gate is not
+# saturated, so classification/payload gradients can move it immediately.
+gate_init_logit = 2.0
 
 [encoder]
 # NOTE: payload_dim is automatically derived from data.payload_size at runtime.
@@ -149,7 +172,7 @@ message_prep_layers  = 2
 # carries. This blind experiment uses four learned bit planes per spatial
 # location; the decoder must recover them while observing the host carrier.
 # Must equal [decoder] bits_per_pixel exactly.
-bits_per_pixel       = 4
+bits_per_pixel       = 1
 # Adaptive capacity: the encoder learns WHICH pixels are safe to embed
 # bits in, rather than uniformly embedding bpp bits everywhere. The gate
 # g ∈ [0,1] per pixel is driven by capacity loss (eta → use more pixels),
@@ -168,7 +191,7 @@ max_delta            = 0.05
 
 [decoder]
 # bits_per_pixel must match [encoder] bits_per_pixel exactly.
-bits_per_pixel     = 4
+bits_per_pixel     = 1
 # Blind decoder: processes normalized modified weights and local detail, then
 # uses gate-biased local attention over neighboring payload-grid cells. The
 # decoder recomputes its gate from modified weights only; no clean checkpoint

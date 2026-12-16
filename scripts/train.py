@@ -302,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     bits_per_pixel = enc_sec.get("bits_per_pixel", dec_sec.get("bits_per_pixel", 1))
     pipeline_sec = file_cfg.get("pipeline", {})
     reference_decoding = pipeline_sec.get("reference_decoding", True)
+    qim_sec = file_cfg.get("qim", {})
 
     encoder_cfg = EncoderConfig(
         payload_dim=payload_bits,
@@ -346,6 +347,12 @@ def main(argv: list[str] | None = None) -> int:
         decoder=decoder_cfg,
         # Blind mode trains the decoder on normalized modified weights alone.
         reference_decoding=reference_decoding,
+        blind_scheme=pipeline_sec.get("blind_scheme", "learned"),
+        qim_step=qim_sec.get("step", 0.001),
+        qim_seed=qim_sec.get("seed", 0),
+        qim_temperature=qim_sec.get("temperature", 10.0),
+        qim_gate_hidden=qim_sec.get("gate_hidden", 16),
+        qim_gate_init_logit=qim_sec.get("gate_init_logit", 2.0),
     )
 
     # ---- Build loss weights ----

@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from models.decoder import DecoderConfig, DensePayloadDecoder
 from models.host_models import build_host_model
+from models.qim import QIMDecoder
 from utils.payload import SUPPORTED_PAYLOAD_SIZES, tensor_to_payload
 from utils.weights import extract_parameters, flatten_weights
 
@@ -86,7 +87,12 @@ def main() -> int:
     }
     if not decoder_state:
         raise ValueError("Training checkpoint has no decoder.* state entries.")
-    decoder = DensePayloadDecoder(decoder_cfg)
+    if pipeline_cfg.get("blind_scheme", "learned") == "qim":
+        # QIM key (step, seed, mean, scale) is restored from the checkpoint's
+        # decoder buffers; no clean host weights are involved.
+        decoder = QIMDecoder()
+    else:
+        decoder = DensePayloadDecoder(decoder_cfg)
     decoder.load_state_dict(decoder_state, strict=True)
     decoder.to(device).eval()
 
