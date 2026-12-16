@@ -47,6 +47,7 @@ from torch import nn
 from evaluation.differentiable_detector import DifferentiableDetector, DifferentiableDetectorConfig
 from models.decoder import DensePayloadDecoder, DecoderConfig, build_decoder
 from models.encoder import EncoderConfig, WeightPayloadEncoder, build_encoder
+from models.qim import QIMDecoder, QIMEmbedder
 from models.host_models import HostModelAdapter, HostModelConfig, HostModelName, build_host_model
 from training.losses import LossInputs
 from utils.representation import (
@@ -80,8 +81,21 @@ class PipelineConfig:
     # False: blind reveal from the modified weights after receiver-side
     # normalization; no clean host representation enters the decoder.
     reference_decoding: bool = True
+    # Blind-mode channel (only used when reference_decoding=False):
+    #   "qim"     keyed dither-modulation QIM + learned capacity gate
+    #             (models/qim.py). Host-interference free; recommended.
+    #   "learned" CNN encoder + CNN/attention reveal network on raw modified
+    #             weights. Kept as the baseline; limited by host interference.
+    blind_scheme: str = "learned"
+    qim_step: float = 0.001
+    qim_seed: int = 0
+    qim_temperature: float = 10.0
+    qim_gate_hidden: int = 16
+    qim_gate_init_logit: float = 2.0
 
     def __post_init__(self) -> None:
+        if self.blind_scheme not in {"learned", "qim"}:
+            raise ValueError("blind_scheme must be 'learned' or 'qim'.")
         if self.encoder is None:
             object.__setattr__(self, "encoder", EncoderConfig(payload_dim=self.payload_bits))
         if self.decoder is None:
@@ -125,10 +139,27 @@ class EmbeddingPipeline(nn.Module):
                 "initialized from a trained --host-checkpoint or trained with "
                 "train_host_model=True. Refusing to evaluate random classifier weights."
             )
-        self.encoder: WeightPayloadEncoder = build_encoder(cfg.encoder)
-        self.decoder: DensePayloadDecoder = build_decoder(cfg.decoder)
+        self.blind_qim = (not cfg.reference_decoding) and cfg.blind_scheme == "qim"
+        if self.blind_qim:
+            if cfg.train_host_model:
+                raise ValueError("blind_scheme='qim' requires a frozen host model.")
+            self.encoder = QIMEmbedder(
+                payload_bits=cfg.payload_bits,
+                step=cfg.qim_step,
+                seed=cfg.qim_seed,
+                adaptive=cfg.encoder.adaptive_capacity,
+                gate_hidden=cfg.qim_gate_hidden,
+                gate_init_logit=cfg.qim_gate_init_logit,
+            )
+            self.decoder = QIMDecoder(
+                step=cfg.qim_step, seed=cfg.qim_seed, temperature=cfg.qim_temperature
+            )
+        else:
+            self.encoder = build_encoder(cfg.encoder)
+            self.decoder = build_decoder(cfg.decoder)
         if (
-            cfg.decoder.gate_conditioned_local_attention
+            not self.blind_qim
+            and cfg.decoder.gate_conditioned_local_attention
             and self.encoder.capacity_gate is not None
             and self.decoder.local_attention is not None
         ):
@@ -180,6 +211,14 @@ class EmbeddingPipeline(nn.Module):
             # Buffer name kept for backward compatibility; now holds the
             # single-channel float image rather than the byte channels.
             self.register_buffer("_cached_original_repr_buf", cached_repr, persistent=False)
+            if self.blind_qim:
+                self.encoder.prepare(
+                    cached_repr, weight_records, stats.scale, stats.num_values
+                )
+                # The receiver's key: the lattice is defined in raw weight
+                # units through this fixed affine map, so the receiver never
+                # recomputes normalisation from the (modified) model.
+                self.decoder.set_key(stats.mean, stats.scale)
 
     def _load_host_checkpoint(self, checkpoint_path: str) -> None:
         """Load a converged task-model checkpoint before payload embedding."""
@@ -205,6 +244,32 @@ class EmbeddingPipeline(nn.Module):
         }
         self.host_model.model.load_state_dict(cleaned, strict=True)
         logger.info("Loaded task host checkpoint from %s", path)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Load weights, keeping the QIM key consistent with this host.
+
+        The QIM key (clean mean/scale) is saved with the decoder so the
+        standalone receiver can use it. The sender, however, always embeds
+        relative to the host loaded here, so if this host differs from the
+        training host the key is reset to match it (otherwise every decoded
+        bit would be noise).
+        """
+        result = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        if getattr(self, "blind_qim", False) and self._cached_weight_records is not None:
+            saved_mean = float(self.decoder.key_mean)
+            saved_scale = float(self.decoder.key_scale)
+            if not (
+                math.isclose(saved_mean, self._norm_mean, rel_tol=1e-6, abs_tol=1e-9)
+                and math.isclose(saved_scale, self._norm_scale, rel_tol=1e-6)
+            ):
+                logger.warning(
+                    "QIM key in checkpoint (mean=%.6g, scale=%.6g) does not match "
+                    "this host (mean=%.6g, scale=%.6g); the host differs from the "
+                    "training host. Re-keying to this host.",
+                    saved_mean, saved_scale, self._norm_mean, self._norm_scale,
+                )
+                self.decoder.set_key(self._norm_mean, self._norm_scale)
+        return result
 
     # ------------------------------------------------------------------
     # Training-mode override
@@ -257,8 +322,11 @@ class EmbeddingPipeline(nn.Module):
         num_weight_values = sum(record.values.numel() for record in weight_records)
         # original_repr is a single-channel float image (1, side, side).
         side = original_repr.shape[-1]
+        bits_per_location = (
+            1 if self.blind_qim else self.encoder.config.bits_per_pixel
+        )
         max_payload_bits = (
-            self.encoder.config.bits_per_pixel
+            bits_per_location
             * original_repr.shape[-2]
             * original_repr.shape[-1]
         )
@@ -266,7 +334,7 @@ class EmbeddingPipeline(nn.Module):
             raise ValueError(
                 f"Payload has {self.config.payload_bits:,} bits, but this host "
                 f"representation supports at most {max_payload_bits:,} bits "
-                f"with bits_per_pixel={self.encoder.config.bits_per_pixel}. "
+                f"with bits_per_pixel={bits_per_location}. "
                 "Increase bits_per_pixel or use a larger host model."
             )
         if self.encoder.grid_side > min(original_repr.shape[-2:]):
@@ -293,6 +361,10 @@ class EmbeddingPipeline(nn.Module):
         # ---- Decoder: recover payload from each replica ----
         if self.config.reference_decoding:
             decoder_input = modified_repr_batch - original_repr_batch
+        elif self.blind_qim:
+            # Already in the key's normalisation (clean mean/scale), which is
+            # exactly what the receiver applies to raw modified weights.
+            decoder_input = modified_repr_batch
         else:
             decoder_input = _normalize_modified_weights(
                 modified_repr_batch,
@@ -301,7 +373,12 @@ class EmbeddingPipeline(nn.Module):
                 num_values=num_weight_values,
             )
 
-        payload_logits = self.decoder(decoder_input, self.config.payload_bits)
+        if self.blind_qim:
+            payload_logits = self.decoder(
+                decoder_input, self.config.payload_bits, num_values=num_weight_values
+            )
+        else:
+            payload_logits = self.decoder(decoder_input, self.config.payload_bits)
         payload_logits_flat = payload_logits.reshape(num_replicas, -1)[
             :, : self.config.payload_bits
         ]
@@ -401,6 +478,10 @@ class EmbeddingPipeline(nn.Module):
                 else:
                     orig = original_repr.to(modified_repr.device).float()
                 decoder_input = modified_repr.float() - orig
+            elif self.blind_qim:
+                return self.decoder.decode(
+                    modified_repr, bits, num_values=self._num_weight_values or None
+                )
             else:
                 decoder_input = modified_repr
             return self.decoder.decode(decoder_input, bits)

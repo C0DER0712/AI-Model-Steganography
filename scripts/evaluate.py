@@ -484,16 +484,17 @@ def main(argv: list[str] | None = None) -> int:
                 roundtrip_repr = normalized_flat.reshape(
                     1, 1, reference_side, reference_side
                 ).to(device)
+            if pipeline.config.reference_decoding:
+                roundtrip_decoded = pipeline.decode(
+                    roundtrip_repr, original_repr, payload_bits
+                )
             else:
-                # Blind mode derives normalization from the modified model
-                # itself. The clean representation is never decoder input.
-                modified_image, _ = weights_to_float_image(roundtrip_flat)
-                roundtrip_repr = torch.from_numpy(modified_image).unsqueeze(0).to(device)
-            roundtrip_decoded = pipeline.decode(
-                roundtrip_repr,
-                original_repr if pipeline.config.reference_decoding else None,
-                payload_bits,
-            )
+                # Blind mode: exactly what scripts/decode_blind.py does. The
+                # decoder receives only the reloaded modified FP32 weights
+                # (plus its own trained parameters / shared key).
+                roundtrip_decoded = pipeline.decode_flat_weights(
+                    roundtrip_flat, payload_bits
+                )
             decoded = roundtrip_decoded
             modified_weight_list.append(roundtrip_flat.cpu())
             payload_bits_list.append(bits.cpu().to(dtype=torch.uint8))
@@ -646,6 +647,21 @@ def main(argv: list[str] | None = None) -> int:
             "detector_results_are_malware_validation": False,
         },
     }
+    results["evaluation_protocol"]["blind_scheme"] = (
+        None if pipeline.config.reference_decoding else pipeline.config.blind_scheme
+    )
+    if getattr(pipeline, "blind_qim", False) and pipeline.encoder.capacity_gate is not None:
+        with torch.no_grad():
+            gate = pipeline.encoder.capacity_gate(pipeline.encoder.gate_features)
+            gate = gate.reshape(-1)[: pipeline._num_weight_values].float().cpu()
+        results["adaptive_gate"] = {
+            "mean": float(gate.mean()),
+            "std": float(gate.std()),
+            "fraction_above_0.5": float((gate > 0.5).float().mean()),
+            "min": float(gate.min()),
+            "max": float(gate.max()),
+        }
+        logger.info("Adaptive gate statistics: %s", results["adaptive_gate"])
     if det_metrics is not None:
         results["detection"] = det_metrics.to_dict()
     if accuracy_result is not None:
@@ -857,6 +873,8 @@ def _pipeline_config_from_toml(
         adaptive_capacity=encoder_values.get("adaptive_capacity", False),
     )
     reference_decoding = pipeline_values.get("reference_decoding", True)
+    pipeline_sec = pipeline_values
+    qim_sec = config.get("qim", {})
     decoder = DecoderConfig(
         input_channels=1 if reference_decoding else 2,
         base_channels=decoder_values.get("base_channels", 64),
@@ -890,6 +908,12 @@ def _pipeline_config_from_toml(
         run_classification=True,
         run_detector=False,
         reference_decoding=reference_decoding,
+        blind_scheme=pipeline_sec.get("blind_scheme", "learned"),
+        qim_step=qim_sec.get("step", 0.001),
+        qim_seed=qim_sec.get("seed", 0),
+        qim_temperature=qim_sec.get("temperature", 10.0),
+        qim_gate_hidden=qim_sec.get("gate_hidden", 16),
+        qim_gate_init_logit=qim_sec.get("gate_init_logit", 2.0),
     )
 
 
