@@ -1,4 +1,4 @@
-"""Keyed dither-modulation (QIM) blind channel with a learned capacity gate.
+"""Keyless/keyed dither-modulation (QIM) blind channel with a learned gate.
 
 WHY THIS EXISTS
 ---------------
@@ -14,11 +14,30 @@ network can beat that limit, because the host weights themselves are the
 interference.
 
 Quantisation index modulation (Chen & Wornell, 2001) removes the host
-interference instead of fighting it: the sender, who knows the clean
-weights, moves each weight onto one of two interleaved lattices chosen by the
-bit. The receiver only checks which lattice a weight sits on, so the clean
-weights never need to be known. A secret per-weight dither (from a seed)
-keeps the lattice unpredictable without the key.
+interference instead of fighting it: the sender moves each weight onto one of
+two interleaved lattices chosen by the bit. The receiver only checks which
+lattice a weight sits on, so the clean weights are never needed.
+
+THREAT MODEL / KEY
+------------------
+The lattice lives in **raw weight units** with an absolute step, so the
+receiver decodes from the modified float32 weights alone — it needs no clean
+model and no per-model normalisation statistics.
+
+* **Keyless (default):** step and dither seed are *public* parameters of the
+  method (Kerckhoffs: public algorithm, no secret). Anyone who knows the
+  convention — including the sender later, with no prior contact with whoever
+  holds the model — can extract. There is no shared secret, matching the
+  "sender only perturbs the model" threat model. Recovery is still exact; the
+  payload is simply not private and the grid is, in principle, detectable.
+* **Keyed:** set a non-public ``seed`` and the per-weight dither becomes
+  unpredictable, so the pattern looks like noise and only a holder of the seed
+  can read it. Recovery is identical with the right seed, ~50 % with a wrong
+  one. The seed is agreed sender<->extractor ahead of time, never stored in
+  the model.
+
+Either way, ``step`` and ``seed`` fully define decoding; the clean model does
+not enter the receiver.
 
 WHAT IS LEARNED
 ---------------
@@ -28,11 +47,8 @@ WHAT IS LEARNED
     modified = w + alpha * (Q_bit(w) - w)
 
 ``alpha`` is differentiable for both objectives: the classification loss
-pushes it down on sensitive weights, the payload loss pushes it up (the
-decoded phase error is ``(1 - alpha) * phi0``, monotone in ``alpha``) and the
-capacity term rewards using more weights. Unlike the old gate, which
-multiplied a zero-initialised residual and so got no gradient at step 0, this
-gate gets a useful gradient immediately. Its inputs are standardised so the
+pushes it down on sensitive weights, the payload loss pushes it up, and the
+capacity term rewards using more weights. Its inputs are standardised so the
 tiny raw weight values do not leave it near-constant.
 
 The receiver decodes each payload cell by averaging ``-cos(phase)`` over the
@@ -70,10 +86,13 @@ def pixel_to_cell_index(
     return (rows[:, None] * grid_side + cols[None, :]).reshape(-1)
 
 
-def keyed_dither(num_pixels: int, step: float, seed: int) -> torch.Tensor:
-    """Secret per-weight lattice offset in [0, step), reproducible from seed."""
+def lattice_dither(num_pixels: int, raw_step: float, seed: int) -> torch.Tensor:
+    """Per-weight lattice offset in [0, raw_step), reproducible from seed.
+
+    Public when ``seed`` is a documented constant (keyless), secret otherwise.
+    """
     generator = torch.Generator(device="cpu").manual_seed(int(seed))
-    return torch.rand(num_pixels, generator=generator, dtype=torch.float64) * step
+    return torch.rand(num_pixels, generator=generator, dtype=torch.float64) * raw_step
 
 
 def layer_features(
@@ -128,11 +147,13 @@ class QIMCapacityGate(nn.Module):
 
 
 class QIMEmbedder(nn.Module):
-    """Sender: keyed dither-modulation QIM with a learned per-weight gate.
+    """Sender: dither-modulation QIM in raw weight units with a learned gate.
 
     Call :meth:`prepare` once with the clean host's weight image before use.
     The forward signature matches ``WeightPayloadEncoder`` so the pipeline,
-    trainer and evaluator can use either.
+    trainer and evaluator can use either. The pipeline works in the clean
+    host's normalised float space; this module converts to raw weight units
+    internally so the lattice the receiver reads is model-independent.
     """
 
     def __init__(
@@ -149,14 +170,20 @@ class QIMEmbedder(nn.Module):
             raise ValueError("qim_step must be positive.")
         self.payload_bits = int(payload_bits)
         self.grid_side = math.ceil(math.sqrt(self.payload_bits))
-        self.step = float(step)
+        # ``step`` is given in normalised units (fraction of the clean weight
+        # range); prepare() converts it once to the absolute raw step the
+        # receiver uses.
+        self.step_norm = float(step)
         self.seed = int(seed)
+        self.raw_step = 0.0
+        self.norm_mean = 0.0
+        self.norm_scale = 1.0
         self.capacity_gate: QIMCapacityGate | None = (
             QIMCapacityGate(3, gate_hidden, gate_init_logit) if adaptive else None
         )
         # Host-specific, recomputed from the clean host at construction time,
         # so they are not saved in checkpoints.
-        self.register_buffer("dither", torch.empty(0), persistent=False)
+        self.register_buffer("dither_raw", torch.empty(0), persistent=False)
         self.register_buffer("cell_index", torch.empty(0, dtype=torch.long), persistent=False)
         self.register_buffer("valid_mask", torch.empty(0), persistent=False)
         self.register_buffer("gate_features", torch.empty(0), persistent=False)
@@ -166,13 +193,20 @@ class QIMEmbedder(nn.Module):
         self,
         clean_image: torch.Tensor,
         weight_records: Sequence[WeightTensor],
+        mean: float,
         scale: float,
         num_values: int,
-    ) -> None:
-        """Precompute dither, cell map and gate features for one clean host."""
+    ) -> float:
+        """Precompute the raw lattice, cell map and gate features.
+
+        Returns the absolute ``raw_step`` the receiver must be told (public).
+        """
         side = clean_image.shape[-1]
-        device = self.dither.device
-        self.dither = keyed_dither(side * side, self.step, self.seed).float().reshape(
+        device = self.dither_raw.device
+        self.norm_mean = float(mean)
+        self.norm_scale = float(scale)
+        self.raw_step = self.step_norm * self.norm_scale
+        self.dither_raw = lattice_dither(side * side, self.raw_step, self.seed).reshape(
             1, 1, side, side
         ).to(device)
         self.cell_index = pixel_to_cell_index(side, side, self.grid_side).to(device)
@@ -193,11 +227,12 @@ class QIMEmbedder(nn.Module):
                 f"{empty} payload cells fall entirely in the weight image's "
                 "padding and could never be recovered; use a smaller payload."
             )
+        return self.raw_step
 
     def forward(
         self, weight_representation: torch.Tensor, payload: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if self.dither.numel() == 0:
+        if self.dither_raw.numel() == 0:
             raise RuntimeError("QIMEmbedder.prepare() must be called before use.")
         if payload.shape[-1] != self.payload_bits:
             raise ValueError(
@@ -205,73 +240,80 @@ class QIMEmbedder(nn.Module):
             )
         device_type = weight_representation.device.type
         with torch.autocast(device_type=device_type, enabled=False):
-            x = weight_representation.float()
-            batch, _, height, width = x.shape
+            x_norm = weight_representation.float()
+            batch, _, height, width = x_norm.shape
+            # Work in raw weight units so the lattice matches the receiver.
+            x_raw = x_norm * self.norm_scale + self.norm_mean
             bits = payload.float()
             padded = F.pad(bits, (0, self.grid_side * self.grid_side - self.payload_bits))
             pixel_bits = padded[:, self.cell_index].reshape(batch, 1, height, width)
+            step = self.raw_step
             # Coset offset: bit 0 -> dither, bit 1 -> dither + step/2.
-            offset = self.dither + pixel_bits * (self.step / 2)
-            target = offset + self.step * torch.round((x - offset) / self.step)
+            offset = self.dither_raw + pixel_bits * (step / 2)
+            target_raw = offset + step * torch.round((x_raw - offset) / step)
             if self.capacity_gate is not None:
                 gate = self.capacity_gate(self.gate_features).expand(batch, -1, -1, -1)
             else:
-                gate = torch.ones_like(x)
-            # Padding cells are not real weights: never modify them.
-            modified = x + gate * (target - x) * self.valid_mask
+                gate = torch.ones_like(x_raw)
+            # Blend in raw space, skip padding cells, convert back to the
+            # pipeline's normalised space.
+            modified_raw = x_raw + gate * (target_raw - x_raw) * self.valid_mask
+            modified_norm = (modified_raw - self.norm_mean) / self.norm_scale
         out_gate = gate if self.capacity_gate is not None else None
-        return modified.to(weight_representation.dtype), out_gate
+        return modified_norm.to(weight_representation.dtype), out_gate
 
 
 class QIMDecoder(nn.Module):
     """Receiver: blind QIM decoding from the modified weights alone.
 
-    Persistent buffers hold the shared key: lattice step, dither seed, and the
-    affine map (mean, scale) that defines the lattice in raw weight units. The
-    clean weights are never needed. The decoder has no learned parameters;
-    ``temperature`` only scales logits for the training BCE.
+    Persistent buffers hold only the *public* lattice parameters: the absolute
+    raw step and the dither seed. The clean model and its normalisation are
+    never needed. There are no learned parameters; ``temperature`` only scales
+    logits for the training BCE.
     """
 
-    def __init__(self, step: float = 0.001, seed: int = 0, temperature: float = 10.0):
+    def __init__(self, raw_step: float = 0.0, seed: int = 0, temperature: float = 10.0):
         super().__init__()
-        self.register_buffer("qim_step", torch.tensor(float(step), dtype=torch.float64))
+        self.register_buffer("qim_step", torch.tensor(float(raw_step), dtype=torch.float64))
         self.register_buffer("qim_seed", torch.tensor(int(seed), dtype=torch.long))
-        self.register_buffer("key_mean", torch.tensor(0.0, dtype=torch.float64))
-        self.register_buffer("key_scale", torch.tensor(1.0, dtype=torch.float64))
         self.register_buffer("temperature", torch.tensor(float(temperature)))
         self._cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
     @torch.no_grad()
-    def set_key(self, mean: float, scale: float) -> None:
-        self.key_mean.fill_(float(mean))
-        self.key_scale.fill_(float(scale))
+    def set_lattice(self, raw_step: float) -> None:
+        self.qim_step.fill_(float(raw_step))
+        self._cache.clear()
 
     def _layout(self, side: int, grid_side: int, device: torch.device):
         key = (side, grid_side, str(device), float(self.qim_step), int(self.qim_seed))
         if key not in self._cache:
-            dither = keyed_dither(side * side, float(self.qim_step), int(self.qim_seed))
+            dither = lattice_dither(side * side, float(self.qim_step), int(self.qim_seed))
             cells = pixel_to_cell_index(side, side, grid_side)
-            self._cache[key] = (dither.float().to(device), cells.to(device))
+            self._cache[key] = (dither.to(device), cells.to(device))
         return self._cache[key]
 
-    def cell_scores(
-        self, x: torch.Tensor, num_bits: int, num_values: int | None = None
+    def _scores_from_raw(
+        self, raw: torch.Tensor, num_bits: int, num_values: int | None
     ) -> torch.Tensor:
-        """Mean ``-cos(phase)`` per cell in [-1, 1]; positive means bit 1."""
-        batch, _, height, width = x.shape
+        """Mean ``-cos(phase)`` per cell from raw weights; positive => bit 1."""
+        if float(self.qim_step) <= 0:
+            raise RuntimeError("QIM lattice step is unset; call set_lattice().")
+        batch = raw.shape[0]
+        total = raw.shape[-1]
+        side = int(math.isqrt(total))
         grid_side = math.ceil(math.sqrt(num_bits))
-        dither, cells = self._layout(height, grid_side, x.device)
-        step = float(self.qim_step)
-        flat = x.reshape(batch, -1).float()
-        phase = (2 * math.pi / step) * (flat - dither)
-        score = -torch.cos(phase)
-        valid = torch.ones(height * width, device=x.device)
+        dither, cells = self._layout(side, grid_side, raw.device)
+        phase = (2 * math.pi / float(self.qim_step)) * (raw.double() - dither)
+        score = (-torch.cos(phase)).to(torch.float64)
+        valid = torch.ones(total, device=raw.device, dtype=torch.float64)
         if num_values is not None:
             valid[num_values:] = 0.0
         score = score * valid
-        sums = torch.zeros(batch, grid_side * grid_side, device=x.device)
+        sums = torch.zeros(batch, grid_side * grid_side, device=raw.device, dtype=torch.float64)
         sums = sums.index_add(1, cells, score)
-        counts = torch.zeros(grid_side * grid_side, device=x.device).index_add(0, cells, valid)
+        counts = torch.zeros(
+            grid_side * grid_side, device=raw.device, dtype=torch.float64
+        ).index_add(0, cells, valid)
         return sums / counts.clamp_min(1.0)
 
     def forward(
@@ -279,12 +321,23 @@ class QIMDecoder(nn.Module):
         weight_representation: torch.Tensor,
         num_bits: int,
         num_values: int | None = None,
+        mean: float = 0.0,
+        scale: float = 1.0,
     ) -> torch.Tensor:
-        """Bit logits from a key-normalised weight image ``(B, 1, H, W)``."""
+        """Training-path logits from the pipeline's normalised image.
+
+        The pipeline keeps weights in the clean host's normalised space for the
+        differentiable classification path, so convert back to raw units here
+        with the (training-time available) ``mean``/``scale``. The real
+        receiver never uses this path — it calls :meth:`decode_flat_weights`
+        on raw weights with no normalisation.
+        """
         device_type = weight_representation.device.type
         with torch.autocast(device_type=device_type, enabled=False):
-            scores = self.cell_scores(weight_representation, num_bits, num_values)
-        return scores * self.temperature
+            flat = weight_representation.reshape(weight_representation.shape[0], -1)
+            raw = flat * float(scale) + float(mean)
+            scores = self._scores_from_raw(raw, num_bits, num_values)
+        return (scores * self.temperature.double()).to(weight_representation.dtype)
 
     @torch.no_grad()
     def decode(
@@ -293,29 +346,25 @@ class QIMDecoder(nn.Module):
         num_bits: int,
         threshold: float = 0.0,
         num_values: int | None = None,
+        mean: float = 0.0,
+        scale: float = 1.0,
     ) -> torch.Tensor:
-        logits = self.forward(weight_representation, num_bits, num_values)
+        logits = self.forward(weight_representation, num_bits, num_values, mean, scale)
         return (logits[:, :num_bits] > threshold).to(torch.uint8).cpu()
 
     @torch.no_grad()
     def decode_flat_weights(
         self, modified_weights: torch.Tensor, num_bits: int, threshold: float = 0.0
     ) -> torch.Tensor:
-        """Blind decode from flattened modified float32 weights only."""
-        flat = modified_weights.reshape(-1).double().to(self.key_mean.device)
+        """Blind decode from flattened modified float32 weights only.
+
+        No clean model, mean or scale is used — only the public raw step and
+        seed. ``modified_weights`` must be the learnable weights in
+        ``extract_parameters`` order.
+        """
+        flat = modified_weights.reshape(-1).double().to(self.qim_step.device)
         num_values = flat.numel()
         side = math.ceil(math.sqrt(num_values))
-        normalized = (flat - self.key_mean) / self.key_scale
-        normalized = F.pad(normalized, (0, side * side - num_values))
-        # Phase in float64 so large weights keep full lattice precision.
-        grid_side = math.ceil(math.sqrt(num_bits))
-        dither, cells = self._layout(side, grid_side, normalized.device)
-        phase = (2 * math.pi / float(self.qim_step)) * (normalized - dither.double())
-        score = (-torch.cos(phase)).float()
-        score[num_values:] = 0.0
-        valid = torch.ones(side * side, device=score.device)
-        valid[num_values:] = 0.0
-        sums = torch.zeros(grid_side * grid_side, device=score.device).index_add(0, cells, score)
-        counts = torch.zeros(grid_side * grid_side, device=score.device).index_add(0, cells, valid)
-        cell_scores = (sums / counts.clamp_min(1.0)).unsqueeze(0)
-        return (cell_scores[:, :num_bits] > threshold).to(torch.uint8).cpu()
+        padded = F.pad(flat, (0, side * side - num_values)).unsqueeze(0)
+        scores = self._scores_from_raw(padded, num_bits, num_values)
+        return (scores[:, :num_bits] > threshold).to(torch.uint8).cpu()

@@ -151,8 +151,9 @@ class EmbeddingPipeline(nn.Module):
                 gate_hidden=cfg.qim_gate_hidden,
                 gate_init_logit=cfg.qim_gate_init_logit,
             )
+            # raw_step is set from the clean host in the prepare() block below.
             self.decoder = QIMDecoder(
-                step=cfg.qim_step, seed=cfg.qim_seed, temperature=cfg.qim_temperature
+                raw_step=0.0, seed=cfg.qim_seed, temperature=cfg.qim_temperature
             )
         else:
             self.encoder = build_encoder(cfg.encoder)
@@ -198,27 +199,44 @@ class EmbeddingPipeline(nn.Module):
         self._norm_mean: float = 0.0
         self._norm_scale: float = 1.0
         self._num_weight_values: int = 0
+        self.register_buffer(
+            "_cached_original_repr_buf", torch.empty(0), persistent=False
+        )
         if not cfg.train_host_model:
-            with torch.no_grad():
-                weight_records = extract_parameters(self.host_model.model)
-                flat_weights = flatten_weights(weight_records)
-                float_image, stats = weights_to_float_image(flat_weights)
-                cached_repr = torch.from_numpy(float_image).float()
-            self._cached_weight_records = weight_records
-            self._norm_mean = stats.mean
-            self._norm_scale = stats.scale
-            self._num_weight_values = stats.num_values
-            # Buffer name kept for backward compatibility; now holds the
-            # single-channel float image rather than the byte channels.
-            self.register_buffer("_cached_original_repr_buf", cached_repr, persistent=False)
-            if self.blind_qim:
-                self.encoder.prepare(
-                    cached_repr, weight_records, stats.scale, stats.num_values
-                )
-                # The receiver's key: the lattice is defined in raw weight
-                # units through this fixed affine map, so the receiver never
-                # recomputes normalisation from the (modified) model.
-                self.decoder.set_key(stats.mean, stats.scale)
+            self._cache_host_representation()
+
+    def _cache_host_representation(self) -> None:
+        """Snapshot the (frozen) host's normalised weight image and, in blind
+        QIM mode, anchor the lattice to these exact weights.
+
+        Must be re-run whenever the host weights change (e.g. after
+        ``load_state_dict`` loads a different host), because the QIM lattice is
+        defined in the carrier's own raw weight units.
+        """
+        with torch.no_grad():
+            weight_records = extract_parameters(self.host_model.model)
+            flat_weights = flatten_weights(weight_records)
+            float_image, stats = weights_to_float_image(flat_weights)
+            cached_repr = torch.from_numpy(float_image).float().to(
+                self._cached_original_repr_buf.device
+            )
+        self._cached_weight_records = weight_records
+        self._norm_mean = stats.mean
+        self._norm_scale = stats.scale
+        self._num_weight_values = stats.num_values
+        # Buffer name kept for backward compatibility; now holds the
+        # single-channel float image rather than the byte channels.
+        self._cached_original_repr_buf = cached_repr
+        if self.blind_qim:
+            raw_step = self.encoder.prepare(
+                cached_repr, weight_records,
+                stats.mean, stats.scale, stats.num_values,
+            )
+            # The receiver needs only the public raw lattice step (and the
+            # public seed already in the decoder): it reads the modified
+            # float32 weights directly, with no clean model or per-model
+            # normalisation statistics.
+            self.decoder.set_lattice(raw_step)
 
     def _load_host_checkpoint(self, checkpoint_path: str) -> None:
         """Load a converged task-model checkpoint before payload embedding."""
@@ -255,20 +273,21 @@ class EmbeddingPipeline(nn.Module):
         bit would be noise).
         """
         result = super().load_state_dict(state_dict, strict=strict, assign=assign)
-        if getattr(self, "blind_qim", False) and self._cached_weight_records is not None:
-            saved_mean = float(self.decoder.key_mean)
-            saved_scale = float(self.decoder.key_scale)
-            if not (
-                math.isclose(saved_mean, self._norm_mean, rel_tol=1e-6, abs_tol=1e-9)
-                and math.isclose(saved_scale, self._norm_scale, rel_tol=1e-6)
+        if not self.config.train_host_model and self._cached_weight_records is not None:
+            # load_state_dict may have replaced the host weights (e.g. an
+            # evaluate run that built a placeholder host, then loaded the
+            # trained checkpoint). Re-snapshot so the cached normalisation and,
+            # for blind QIM, the lattice stay anchored to the actual carrier.
+            previous_scale = self._norm_scale
+            self._cache_host_representation()
+            if self.blind_qim and not math.isclose(
+                previous_scale, self._norm_scale, rel_tol=1e-6
             ):
-                logger.warning(
-                    "QIM key in checkpoint (mean=%.6g, scale=%.6g) does not match "
-                    "this host (mean=%.6g, scale=%.6g); the host differs from the "
-                    "training host. Re-keying to this host.",
-                    saved_mean, saved_scale, self._norm_mean, self._norm_scale,
+                logger.info(
+                    "Re-anchored QIM lattice to the loaded host (weight scale "
+                    "%.6g -> %.6g).",
+                    previous_scale, self._norm_scale,
                 )
-                self.decoder.set_key(self._norm_mean, self._norm_scale)
         return result
 
     # ------------------------------------------------------------------
@@ -362,8 +381,8 @@ class EmbeddingPipeline(nn.Module):
         if self.config.reference_decoding:
             decoder_input = modified_repr_batch - original_repr_batch
         elif self.blind_qim:
-            # Already in the key's normalisation (clean mean/scale), which is
-            # exactly what the receiver applies to raw modified weights.
+            # Normalised modified image; the decoder converts back to raw
+            # units with the (training-time available) clean mean/scale.
             decoder_input = modified_repr_batch
         else:
             decoder_input = _normalize_modified_weights(
@@ -375,7 +394,8 @@ class EmbeddingPipeline(nn.Module):
 
         if self.blind_qim:
             payload_logits = self.decoder(
-                decoder_input, self.config.payload_bits, num_values=num_weight_values
+                decoder_input, self.config.payload_bits,
+                num_values=num_weight_values, mean=norm_mean, scale=norm_scale,
             )
         else:
             payload_logits = self.decoder(decoder_input, self.config.payload_bits)
@@ -467,7 +487,7 @@ class EmbeddingPipeline(nn.Module):
             if self.config.reference_decoding:
                 if original_repr is None:
                     device = modified_repr.device
-                    if self._cached_original_repr_buf is not None:
+                    if self._cached_original_repr_buf.numel() > 0:
                         orig = self._cached_original_repr_buf.to(device).float()
                     else:
                         weight_records = extract_parameters(self.host_model.model)
@@ -480,7 +500,9 @@ class EmbeddingPipeline(nn.Module):
                 decoder_input = modified_repr.float() - orig
             elif self.blind_qim:
                 return self.decoder.decode(
-                    modified_repr, bits, num_values=self._num_weight_values or None
+                    modified_repr, bits,
+                    num_values=self._num_weight_values or None,
+                    mean=self._norm_mean, scale=self._norm_scale,
                 )
             else:
                 decoder_input = modified_repr

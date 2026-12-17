@@ -30,9 +30,9 @@
 
 `blind_scheme = "qim"` (models/qim.py, default in configs/experiment_blind.toml):
 
-* **Keyed dither-modulation QIM.** The sender snaps each weight onto one of
-  two interleaved lattices chosen by its bit (plus a secret per-weight dither
-  from `qim.seed`). The receiver checks which lattice each weight is on, so the
+* **Dither-modulation QIM.** The sender snaps each weight onto one of two
+  interleaved lattices chosen by its bit (plus a per-weight dither from
+  `qim.seed`). The receiver checks which lattice each weight is on, so the
   clean weights are never needed and host interference disappears.
 * **Learned adaptive capacity gate** sets the strength `alpha` per weight:
   `w' = w + alpha * (Q_bit(w) - w)`. It gets real gradients from step 0 from
@@ -40,21 +40,57 @@
   Inputs are standardised and include the weight's layer scale and relative
   magnitude, so it can learn which layers and weights are sensitive.
 * **Receiver**: averages `-cos(phase)` over each bit's weights. Skipped weights
-  read as ~0 (erasures), not wrong votes. The key (step, seed, clean
-  mean/scale) is saved in the checkpoint's decoder buffers.
+  read as ~0 (erasures), not wrong votes.
 * Max change per weight is `step/2` (0.0005 normalised, ~1% relative weight
   change overall). `bits_per_pixel = 1`.
 * evaluate.py now decodes blind runs exactly like `decode_blind.py` (from the
   reloaded FP32 weights only) and reports gate statistics.
 
-Checked on CPU: real MobileNetV2 weights, 64 KB and 256 KB, blind decode after
-FP32 save/reload = 100.000% bit accuracy (untrained gate); wrong seed = ~50%;
-`decode_blind.py` recovers the 64 KB file byte-exact. Host accuracy must be
-measured on Kaggle with the CIFAR-10 checkpoint.
+## Threat model and the key
 
-Limits: capacity is ~1 bit per weight (~273 KB on MobileNetV2-CIFAR);
-more needs multi-level QIM. Robustness to re-quantisation/fine-tuning is
-untested and scales with `step`. Use the RS notebooks if any cells are gated
-off.
+The lattice is anchored in **raw weight units** with an absolute step, so the
+receiver decodes from the modified float32 weights alone. It needs **no clean
+model and no per-model normalisation** — only two public numbers: the raw
+`step` and the dither `seed`.
+
+* **Keyless (default, Mohamed's model).** `step` and `seed` are a *public
+  convention*: the sender only perturbs the model, and anyone following the
+  convention extracts the payload. There is no shared secret. Recovery is
+  still exact; the payload is simply not private and the grid is in principle
+  detectable.
+* **Keyed.** Make `seed` secret and shared sender↔extractor only; recovery is
+  identical with the right seed, ~50% with a wrong one, and the pattern looks
+  like noise.
+
+An earlier version shipped the clean model's mean/scale to the receiver; that
+was not truly keyless. The lattice now also re-anchors to whatever host is
+actually loaded (`EmbeddingPipeline.load_state_dict`), which fixes a blind
+evaluate run that otherwise read noise when the host was loaded after the
+pipeline was built.
+
+## File-level payloads and hash verification
+
+A real file is framed as `[8-byte length header][file bytes][zero padding]`
+up to the carrier capacity (`utils/payload.file_to_payload` /
+`payload_to_file`); the header lets the receiver drop the padding and
+reconstruct the exact bytes. `scripts/blind_file_roundtrip.py` runs the whole
+keyless path on a real file and compares SHA-256 of the input and the
+recovered file.
+
+Checked on CPU, real MobileNetV2 weights:
+* Keyless file round-trip (`blind_file_roundtrip.py`, 64 KB carrier): **SHA-256
+  exact match, BER 0**, with the receiver given only the public step + seed —
+  both gate-off and gate-on.
+* Blind decode at 64 KB and 256 KB after FP32 save/reload: 100.000% bit
+  accuracy; wrong seed ~50%.
+* `scripts/decode_blind.py` recovers the 64 KB payload byte-exact.
+* 203 unit tests pass.
+
+Host-accuracy drop on CIFAR-10 must still be measured on Kaggle with the
+trained checkpoint.
+
+Limits: capacity is ~1 bit per weight (~273 KB on MobileNetV2-CIFAR); more
+needs multi-level QIM. Robustness to re-quantisation/fine-tuning is untested
+and scales with `step`. Use the RS notebooks if any cells are gated off.
 
 `blind_scheme = "learned"` reproduces the old baseline.

@@ -110,7 +110,12 @@ blind_scheme = "qim"
 # distortion; smaller = stealthier. Decoding is exact for any step as long as
 # the gate keeps alpha > 0.5 on enough weights of each cell.
 step = 0.001
-# Secret key: seeds the per-weight dither. Wrong seed => ~50% bit accuracy.
+# Seeds the per-weight dither. KEYLESS (default threat model): this is a
+# PUBLIC convention constant, not a secret — the sender only perturbs the
+# model, and anyone following the convention (same seed + step) extracts the
+# payload. For a KEYED variant instead, keep this secret and share it only
+# with the extractor; a wrong seed then yields ~50% bit accuracy. Either way
+# the receiver needs no clean model and no per-model statistics.
 seed = 20261216
 # Scales logits for the payload BCE only. Fixed (not learned) so the payload
 # loss keeps a margin instead of letting the gate slide to alpha ~ 0.5.

@@ -66,8 +66,8 @@ def test_wrong_key_reads_noise() -> None:
     pipeline = _pipeline(seed=7)
     payload = torch.randint(0, 2, (BITS,)).float()
     raw = _raw_modified(pipeline, payload)
-    wrong = QIMDecoder(step=pipeline.config.qim_step, seed=8)
-    wrong.set_key(pipeline._norm_mean, pipeline._norm_scale)
+    raw_step = pipeline.config.qim_step * pipeline._norm_scale
+    wrong = QIMDecoder(raw_step=raw_step, seed=8)  # wrong seed, same public step
     accuracy = (wrong.decode_flat_weights(raw, BITS)[0].float() == payload).float().mean()
     assert 0.35 < accuracy < 0.65
 
@@ -87,11 +87,14 @@ def test_gate_receives_gradient_from_first_step() -> None:
     assert first is not None and first.abs().sum() > 0
 
 
-def test_decoder_state_dict_carries_the_key() -> None:
+def test_decoder_needs_only_public_step_and_seed() -> None:
+    """A fresh receiver with just the public raw step + seed decodes exactly.
+
+    No clean model, mean or scale is supplied to the receiver.
+    """
     pipeline = _pipeline()
-    state = pipeline.decoder.state_dict()
-    receiver = QIMDecoder()
-    receiver.load_state_dict(state, strict=True)
+    raw_step = pipeline.config.qim_step * pipeline._norm_scale
+    receiver = QIMDecoder(raw_step=raw_step, seed=pipeline.config.qim_seed)
     payload = torch.randint(0, 2, (BITS,)).float()
     raw = _raw_modified(pipeline, payload)
     assert torch.equal(receiver.decode_flat_weights(raw, BITS)[0].float(), payload)
