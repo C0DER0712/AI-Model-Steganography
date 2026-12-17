@@ -4,11 +4,14 @@ import torch
 from utils.payload import (
     SUPPORTED_PAYLOAD_SIZES,
     bit_error_rate,
+    file_to_payload,
     generate_payload,
     load_payload,
     payload_dataset,
+    payload_to_file,
     payload_to_tensor,
     save_payload,
+    sha256_hex,
     tensor_to_payload,
 )
 
@@ -83,3 +86,51 @@ def test_bit_error_rate_measures_bit_integrity() -> None:
 def test_bit_error_rate_rejects_size_mismatch() -> None:
     with pytest.raises(ValueError, match="same number of bits"):
         bit_error_rate(bytes([0]), bytes([0, 1]))
+
+
+def test_sha256_hex_matches_for_bytes_and_file(tmp_path) -> None:
+    data = b"exact-recovery-proof"
+    path = tmp_path / "blob.bin"
+    path.write_bytes(data)
+
+    assert sha256_hex(data) == sha256_hex(path)
+    assert len(sha256_hex(data)) == 64
+
+
+def test_file_payload_round_trip_reconstructs_exact_bytes(tmp_path) -> None:
+    source = tmp_path / "source.bin"
+    source.write_bytes(bytes(range(256)) * 37 + b"tail")
+    capacity = SUPPORTED_PAYLOAD_SIZES["64KB"]
+
+    payload = file_to_payload(source, capacity)
+    assert len(payload) == capacity
+
+    out = tmp_path / "recovered.bin"
+    recovered_path, recovered_len = payload_to_file(payload, out)
+
+    assert recovered_len == source.stat().st_size
+    assert recovered_path.read_bytes() == source.read_bytes()
+    assert sha256_hex(recovered_path) == sha256_hex(source)
+
+
+def test_file_payload_survives_bit_perfect_channel(tmp_path) -> None:
+    # A bit-perfect channel (bytes -> bits -> bytes) must preserve the file,
+    # which is the condition the QIM round-trip script verifies by hash.
+    source = tmp_path / "doc.txt"
+    source.write_bytes(b"blind keyless payload" * 100)
+    capacity = SUPPORTED_PAYLOAD_SIZES["64KB"]
+
+    payload = file_to_payload(source, capacity)
+    transported = tensor_to_payload(payload_to_tensor(payload))
+
+    out = tmp_path / "out.txt"
+    payload_to_file(transported, out)
+    assert sha256_hex(out) == sha256_hex(source)
+
+
+def test_file_to_payload_rejects_oversized_file(tmp_path) -> None:
+    source = tmp_path / "big.bin"
+    source.write_bytes(b"x" * 2048)
+
+    with pytest.raises(ValueError, match="payload capacity"):
+        file_to_payload(source, 1024)

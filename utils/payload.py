@@ -6,6 +6,7 @@ does not generate, transform, execute, or otherwise handle malware.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -13,6 +14,12 @@ from typing import Literal
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+
+# Length header prepended to every file payload so the exact file size is
+# recoverable blind (the carrier is padded with zeros up to the fixed payload
+# capacity, and those pad bytes must be dropped on extraction). 8 bytes =
+# unsigned 64-bit big-endian length, which covers any payload size we support.
+FILE_LENGTH_HEADER_BYTES = 8
 
 
 PayloadSize = Literal["64KB", "128KB", "256KB", "512KB", "1MB"]
@@ -125,6 +132,127 @@ def load_payload(path: str | Path) -> bytes:
         raise FileNotFoundError(f"Payload file not found: {source}")
 
     return source.read_bytes()
+
+
+def sha256_hex(data: bytes | bytearray | memoryview | str | Path) -> str:
+    """Return the hex SHA-256 digest of raw bytes or of a file's contents.
+
+    Args:
+        data: Raw bytes, or a path to a file to hash.
+
+    Returns:
+        64-character lowercase hexadecimal SHA-256 digest.
+    """
+
+    if isinstance(data, (str, Path)):
+        digest = hashlib.sha256()
+        with open(Path(data).expanduser(), "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    return hashlib.sha256(bytes(data)).hexdigest()
+
+
+def file_to_payload(
+    path: str | Path,
+    capacity_bytes: int,
+    *,
+    header_bytes: int = FILE_LENGTH_HEADER_BYTES,
+) -> bytes:
+    """Pack a real file into a fixed-capacity payload with a length header.
+
+    The returned payload is exactly ``capacity_bytes`` long:
+    ``[big-endian uint length header][file bytes][zero padding]``. The header
+    lets :func:`payload_to_file` recover the exact original bytes after a blind
+    round-trip, because the trailing zero padding is indistinguishable from
+    real data without it.
+
+    Args:
+        path: File to embed.
+        capacity_bytes: Total payload capacity in bytes (e.g. 64*1024).
+        header_bytes: Width of the length header.
+
+    Returns:
+        Payload bytes of length ``capacity_bytes``.
+
+    Raises:
+        FileNotFoundError: If the file does not exist.
+        ValueError: If the file (plus header) does not fit in the capacity.
+    """
+
+    source = Path(path).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"Payload file not found: {source}")
+
+    file_bytes = source.read_bytes()
+    file_len = len(file_bytes)
+    max_file_bytes = capacity_bytes - header_bytes
+    if max_file_bytes < 0:
+        raise ValueError(
+            f"capacity_bytes={capacity_bytes} is smaller than the "
+            f"{header_bytes}-byte length header."
+        )
+    if file_len > max_file_bytes:
+        raise ValueError(
+            f"File is {file_len} bytes but the payload capacity only holds "
+            f"{max_file_bytes} bytes after the {header_bytes}-byte header; "
+            "use a larger payload size or a smaller file."
+        )
+    if file_len >= 256 ** header_bytes:
+        raise ValueError(
+            f"File length {file_len} does not fit in a {header_bytes}-byte header."
+        )
+
+    header = file_len.to_bytes(header_bytes, byteorder="big")
+    padding = bytes(capacity_bytes - header_bytes - file_len)
+    return header + file_bytes + padding
+
+
+def payload_to_file(
+    payload: bytes | bytearray | memoryview,
+    out_path: str | Path,
+    *,
+    header_bytes: int = FILE_LENGTH_HEADER_BYTES,
+) -> tuple[Path, int]:
+    """Reconstruct the original file from a recovered fixed-capacity payload.
+
+    Reads the length header written by :func:`file_to_payload`, drops the zero
+    padding, and writes exactly the original bytes.
+
+    Args:
+        payload: Recovered payload bytes (full capacity, header + data + pad).
+        out_path: Destination for the reconstructed file.
+        header_bytes: Width of the length header.
+
+    Returns:
+        Tuple ``(resolved_path, file_length)``.
+
+    Raises:
+        ValueError: If the payload is shorter than the header, or the header
+            claims more bytes than the payload can hold.
+    """
+
+    data = bytes(payload)
+    if len(data) < header_bytes:
+        raise ValueError(
+            f"Payload of {len(data)} bytes is shorter than the "
+            f"{header_bytes}-byte length header."
+        )
+    file_len = int.from_bytes(data[:header_bytes], byteorder="big")
+    available = len(data) - header_bytes
+    if file_len > available:
+        raise ValueError(
+            f"Length header claims {file_len} bytes but only {available} are "
+            "present after the header; the payload was likely decoded with the "
+            "wrong key/convention or is corrupt."
+        )
+    file_bytes = data[header_bytes : header_bytes + file_len]
+
+    destination = Path(out_path).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(file_bytes)
+    return destination, file_len
 
 
 def bit_error_rate(original: bytes | torch.Tensor, recovered: bytes | torch.Tensor) -> float:
