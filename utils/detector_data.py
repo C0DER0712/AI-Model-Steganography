@@ -76,25 +76,28 @@ def count_attackable_parameters(state_dict: Mapping[str, Any]) -> int:
     )
 
 
-def embed_random_lsb_payload(
+def embed_lsb_payload_bytes(
     state_dict: Mapping[str, Any],
     *,
     severity: int,
-    payload_bytes: int,
-    seed: int,
+    payload: bytes | bytearray | memoryview,
 ) -> dict[str, Any]:
-    """Return a copy with a benign random bitstring tiled into float32 LSBs.
+    """Return a copy with an explicit benign byte payload tiled into float32 LSBs.
 
-    `severity` is the number of least significant mantissa bits replaced per
-    parameter (1..23), as in the paper's X-LSB stress-test. The payload is a
-    seeded random byte sequence, repeated if the model has more bit slots than
-    payload bits; if it has fewer slots, only the fitting prefix is written.
-    This is a benign detector surrogate, not malware.
+    This is the shared X-LSB-Attack-Fill core (matching the Model X-Ray /
+    EvilModel ``x_lsb_attack`` carrier). ``severity`` is the number of least
+    significant mantissa bits replaced per parameter (1..23). The payload bits
+    are streamed through consecutive X-LSB slots and repeated if the model has
+    more slots than payload bits; if it has fewer, only the fitting prefix is
+    written. Taking explicit bytes (rather than only a seeded random blob) lets
+    callers control payload *entropy*, which changes the residual statistics a
+    detector sees. This is a benign detector surrogate, not malware.
     """
     if not 1 <= severity <= 23:
         raise ValueError("severity must be between 1 and 23 for float32 mantissas")
-    if payload_bytes < 1:
-        raise ValueError("payload_bytes must be positive")
+    payload = bytes(payload)
+    if len(payload) < 1:
+        raise ValueError("payload must be at least one byte")
 
     result = dict(state_dict)
     names = [
@@ -113,7 +116,6 @@ def embed_random_lsb_payload(
     if not np.isfinite(flat).all():
         raise ValueError("Checkpoint parameters contain NaN/Inf; refusing LSB rewrite")
 
-    payload = np.random.default_rng(seed).bytes(payload_bytes)
     payload_bits = np.unpackbits(np.frombuffer(payload, dtype=np.uint8), bitorder="big")
     raw = flat.view(np.uint32)
     mask = np.uint32((1 << severity) - 1)
@@ -137,6 +139,26 @@ def embed_random_lsb_payload(
         result[name] = restored.to(dtype=original.dtype)
         offset += length
     return result
+
+
+def embed_random_lsb_payload(
+    state_dict: Mapping[str, Any],
+    *,
+    severity: int,
+    payload_bytes: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Return a copy with a benign *random* bitstring tiled into float32 LSBs.
+
+    Thin wrapper over :func:`embed_lsb_payload_bytes` that generates a seeded,
+    maximum-entropy random payload. This reproduces the paper's random X-LSB
+    surrogate exactly; use :func:`embed_lsb_payload_bytes` with an
+    entropy-controlled payload to study detectability versus payload entropy.
+    """
+    if payload_bytes < 1:
+        raise ValueError("payload_bytes must be positive")
+    payload = np.random.default_rng(seed).bytes(payload_bytes)
+    return embed_lsb_payload_bytes(state_dict, severity=severity, payload=payload)
 
 
 def state_dict_to_gf(state_dict: Mapping[str, Any], *, imsize: int) -> np.ndarray:
