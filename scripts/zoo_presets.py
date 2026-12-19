@@ -35,7 +35,10 @@ ZOO_HELDOUT = "resnet50:3"
 # --- SMOKE wiring check (CPU, random-init fake data) ----------------------- #
 # Still cross-architecture (mobilenet train, resnet18 held-out) so the plumbing
 # of the generalization split is exercised, but tiny and fast.
-ZOO_SMOKE_TRAIN = "mobilenet_v2:4"
+# NOTE: train_detector.py requires >= 5 independent source checkpoints in the
+# TRAIN zoo (it does its own internal train/held-out split), so the smoke train
+# count must stay >= 5 even though it is only a wiring check.
+ZOO_SMOKE_TRAIN = "mobilenet_v2:6"
 ZOO_SMOKE_HELDOUT = "resnet18:2"
 
 __all__ = ["ZOO_TRAIN", "ZOO_HELDOUT", "ZOO_SMOKE_TRAIN", "ZOO_SMOKE_HELDOUT"]
