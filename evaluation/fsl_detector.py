@@ -91,6 +91,11 @@ class FSLConfig:
     loss_threshold_lower: float = 0.1
     loss_threshold_upper: float = 0.4
     exhaustive_triplets: bool = False
+    # Adaptive-batch OOM guard: when a CUDA OOM hits, the training batch size is
+    # halved (down to this floor) and the epoch retried, so a large
+    # imsize/batch_size degrades in speed rather than crashing the run. The floor
+    # stays >= 2 so BatchNorm never sees a size-1 batch.
+    min_batch_size: int = 2
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +526,9 @@ class FSLDetector:
         self._input_mean = 0.0
         self._input_std = 1.0
         self._normalization_enabled = False
+        # Adaptive training batch cap (None = start from config.batch_size);
+        # lowered by the OOM guard in fit().
+        self._batch_cap: Optional[int] = None
 
     # ------------------------------------------------------------------
     # Fit
@@ -572,34 +580,33 @@ class FSLDetector:
             cfg.num_epochs,
         )
 
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+        self._batch_cap = cfg.batch_size
+
         self.srnet.train()
         for epoch in range(1, cfg.num_epochs + 1):
             triplet_ds.resample()
-            loader = DataLoader(
-                triplet_ds,
-                batch_size=min(cfg.batch_size, len(triplet_ds)),
-                shuffle=True,
-                drop_last=False,
-            )
-            epoch_loss = 0.0
-            num_batches = 0
-            for anchors, positives, negatives in loader:
-                anchors = self._normalize_input(anchors.to(self.device))
-                positives = self._normalize_input(positives.to(self.device))
-                negatives = self._normalize_input(negatives.to(self.device))
-
-                emb_a = self.srnet.embed(anchors)
-                emb_p = self.srnet.embed(positives)
-                emb_n = self.srnet.embed(negatives)
-
-                loss = triplet_loss(emb_a, emb_p, emb_n, margin=cfg.triplet_margin)
-
-                optimizer.zero_grad()
-                loss.backward()
-                optimizer.step()
-
-                epoch_loss += loss.item()
-                num_batches += 1
+            # Retry the epoch at a smaller batch if CUDA runs out of memory.
+            while True:
+                bs = max(1, min(self._batch_cap, len(triplet_ds)))
+                try:
+                    epoch_loss, num_batches = self._run_epoch(
+                        triplet_ds, optimizer, bs, cfg.triplet_margin
+                    )
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    floor = max(2, cfg.min_batch_size)
+                    if self._batch_cap <= floor:
+                        raise
+                    self._batch_cap = max(floor, self._batch_cap // 2)
+                    logger.warning(
+                        "CUDA OOM at imsize=%d; retrying epoch at batch_size=%d. "
+                        "Lower --imsize/--embedding-dim for more headroom.",
+                        cfg.imsize, self._batch_cap,
+                    )
 
             mean_loss = epoch_loss / max(num_batches, 1)
             epoch_losses.append(mean_loss)
@@ -617,10 +624,51 @@ class FSLDetector:
 
         # ---- Fit classifier on training embeddings ----
         self.srnet.eval()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
         self._fit_classifier(fsl_ds)
         self._is_fitted = True
         logger.info("FSLDetector fitted.")
         return epoch_losses
+
+    def _run_epoch(
+        self,
+        triplet_ds: "TripletDataset",
+        optimizer: torch.optim.Optimizer,
+        batch_size: int,
+        margin: float,
+    ) -> Tuple[float, int]:
+        """One training epoch at the given batch size (BatchNorm sees the batch).
+
+        Drops only a would-be size-1 tail batch so BatchNorm never trains on a
+        single sample. A CUDA OOM propagates to the caller, which halves the
+        batch and retries the epoch.
+        """
+        n = len(triplet_ds)
+        drop_last = n > batch_size and (n % batch_size == 1)
+        loader = DataLoader(
+            triplet_ds, batch_size=batch_size, shuffle=True, drop_last=drop_last
+        )
+        epoch_loss = 0.0
+        num_batches = 0
+        for anchors, positives, negatives in loader:
+            anchors = self._normalize_input(anchors.to(self.device))
+            positives = self._normalize_input(positives.to(self.device))
+            negatives = self._normalize_input(negatives.to(self.device))
+
+            loss = triplet_loss(
+                self.srnet.embed(anchors),
+                self.srnet.embed(positives),
+                self.srnet.embed(negatives),
+                margin=margin,
+            )
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+
+            epoch_loss += loss.item()
+            num_batches += 1
+        return epoch_loss, num_batches
 
     # ------------------------------------------------------------------
     # Predict
@@ -780,13 +828,27 @@ class FSLDetector:
         all_embeddings: List[Tensor] = []
         all_labels: List[int] = []
 
-        loader = DataLoader(fsl_ds, batch_size=16, shuffle=False)
+        # OOM-safe inference pass: halve the embed batch on any CUDA OOM (down to
+        # 1 -- safe here since SRNet is in eval mode and uses running BN stats).
+        bs = min(16, self._batch_cap or 16)
         with torch.no_grad():
-            for imgs, labels in loader:
-                imgs = self._normalize_input(imgs.to(self.device))
-                embs = self.srnet.embed(imgs)
-                all_embeddings.append(embs.cpu())
-                all_labels.extend(labels.tolist())
+            while True:
+                all_embeddings.clear(); all_labels.clear()
+                loader = DataLoader(fsl_ds, batch_size=max(1, bs), shuffle=False)
+                try:
+                    for imgs, labels in loader:
+                        imgs = self._normalize_input(imgs.to(self.device))
+                        embs = self.srnet.embed(imgs)
+                        all_embeddings.append(embs.cpu())
+                        all_labels.extend(labels.tolist())
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    if bs <= 1:
+                        raise
+                    bs = max(1, bs // 2)
+                    logger.warning("CUDA OOM while embedding; retrying at batch_size=%d.", bs)
 
         embeddings = torch.cat(all_embeddings, dim=0)
 
