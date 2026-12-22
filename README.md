@@ -121,6 +121,27 @@ It uses a public seed by default, so this demonstrates extraction rather than
 secrecy. The input file, including the length header, must fit in the selected
 carrier capacity.
 
+### Edge Model-Stego: surviving full-integer quantization (`EdgeML-stego` branch)
+
+The `edgeml_stego/` package implements the reframed edge-steganography study
+(see [docs/edgeml_stego_reframing.md](docs/edgeml_stego_reframing.md)): a
+**quantization-native INT8-codebook carrier** that survives the full-integer
+TFLite deployment step *by construction* (byte-exact SHA-256), where the fp32
+carriers (LSB, QIM) are destroyed. It includes a TFLite-faithful quantization
+simulator (validated bit-for-bit against a real `tf.lite` conversion), a
+permutation-symmetry (NeuPerm) defense closer on a tiny full-integer model, an
+edge-budget gateway detector, and a covert-capacity sweep.
+
+```bash
+python scripts/edgeml_roundtrip.py --file README.md --host tinykws
+```
+
+This embeds a real file into the host's INT8 codebook, runs a standard
+full-integer quantization, recovers the payload blind from the deployed int8
+codes, and verifies the SHA-256 matches *after* quantization. The full study
+(CPU smoke + Kaggle GPU) is in
+[kaggle_edgeml_stego_experiment.ipynb](kaggle_edgeml_stego_experiment.ipynb).
+
 ### Train and evaluate the experiment
 
 The Kaggle notebook [kaggle_blind_decoder_experiment.ipynb](kaggle_blind_decoder_experiment.ipynb)

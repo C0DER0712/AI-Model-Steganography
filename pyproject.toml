@@ -40,3 +40,6 @@ packages = ["models", "training", "evaluation", "utils", "scripts"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+markers = [
+    "slow: tests that run a real TensorFlow/tf.lite conversion (skippable, TF-gated)",
+]
